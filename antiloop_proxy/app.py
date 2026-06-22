@@ -57,6 +57,12 @@ SENSITIVE_PATTERNS = [
     re.compile(r"(?i)(password\s*[=:]\s*)[^\s,;]+"),
 ]
 
+XMLISH_FAKE_TOOL_CALL_PATTERNS = [
+    re.compile(r"<tool_call>", re.IGNORECASE),
+    re.compile(r"<function=[^>]+>", re.IGNORECASE),
+    re.compile(r"<parameter=[^>]+>", re.IGNORECASE),
+]
+
 
 @dataclass(slots=True)
 class Settings:
@@ -220,6 +226,15 @@ def significant_tokens(text: str) -> set[str]:
 
 
 
+def detect_xmlish_fake_tool_call(content_text: str, *, tool_calls_count: int) -> bool:
+    if tool_calls_count > 0 or not content_text:
+        return False
+
+    matches = sum(bool(pattern.search(content_text)) for pattern in XMLISH_FAKE_TOOL_CALL_PATTERNS)
+    return matches >= 2
+
+
+
 def evaluate_loop(messages: list[dict[str, Any]], settings: Settings) -> LoopResult:
     recent_messages = (
         messages[-settings.loop_message_lookback :]
@@ -346,12 +361,19 @@ def apply_request_policy(body: dict[str, Any], settings: Settings) -> tuple[dict
 
 
 
-def build_problem_summary(meta: RequestMeta, finish_reason: str | None, tool_calls_count: int) -> str:
+def build_problem_summary(
+    meta: RequestMeta,
+    finish_reason: str | None,
+    tool_calls_count: int,
+    content_text: str,
+) -> str:
     problem = ""
     if meta.last_role == "tool" and not meta.injection_skipped and finish_reason == "stop":
         problem += "  *** PROBLEM: finish_reason=stop after tool result — upstream may have abandoned tool calling.\n"
     if meta.last_role == "tool" and not meta.injection_skipped and tool_calls_count == 0:
         problem += "  *** PROBLEM: 0 tool_calls after tool result — client may terminate early.\n"
+    if detect_xmlish_fake_tool_call(content_text, tool_calls_count=tool_calls_count):
+        problem += "  *** PROBLEM: fake XML-ish tool call markup detected in assistant text with no structured tool_calls.\n"
     if finish_reason == "length":
         problem += "  *** WARNING: response truncated due to max_tokens.\n"
     return problem
@@ -418,7 +440,7 @@ def log_response(
     redact: bool,
 ) -> None:
     ts = utc_now()
-    problem = build_problem_summary(meta, finish_reason, tool_calls_count)
+    problem = build_problem_summary(meta, finish_reason, tool_calls_count, content_text)
     summary = (
         f"[{ts}] RESPONSE #{request_id}{' (stream)' if streamed else ''}\n"
         f"  upstream_status: {status_code}\n"

@@ -6,7 +6,15 @@ from pathlib import Path
 import httpx
 from fastapi.testclient import TestClient
 
-from antiloop_proxy.app import Settings, apply_request_policy, create_app, evaluate_loop, preview
+from antiloop_proxy.app import (
+    Settings,
+    apply_request_policy,
+    build_problem_summary,
+    create_app,
+    detect_xmlish_fake_tool_call,
+    evaluate_loop,
+    preview,
+)
 
 
 class FakeResponse:
@@ -127,6 +135,24 @@ def test_preview_redacts_sensitive_values():
     assert "super-secret-token" not in rendered
     assert "abc123" not in rendered
     assert "<redacted>" in rendered
+
+
+
+def test_detect_xmlish_fake_tool_call_matches_fake_markup_without_structured_tool_calls():
+    content = """Запускаю команду:\n<tool_call>\n<function=terminal>\n<parameter=command>oci --help 2>&1</parameter>\n</function>\n</tool_call>"""
+    assert detect_xmlish_fake_tool_call(content, tool_calls_count=0) is True
+
+
+
+def test_build_problem_summary_flags_xmlish_fake_tool_call_text():
+    meta = apply_request_policy(base_body(), Settings(mode="balanced", log_dir=Path("/tmp/antiloop-test")))[1]
+    problem = build_problem_summary(
+        meta,
+        finish_reason="stop",
+        tool_calls_count=0,
+        content_text="<tool_call><function=terminal><parameter=command>whoami</parameter></function></tool_call>",
+    )
+    assert "fake XML-ish tool call" in problem
 
 
 
