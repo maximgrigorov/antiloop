@@ -31,6 +31,8 @@ class FakeResponse:
 
 class FakeAsyncClient:
     last_request: dict | None = None
+    requests: list[dict] = []
+    responses: list[FakeResponse] = []
 
     def __init__(self, *args, **kwargs):
         self.timeout = kwargs.get("timeout")
@@ -41,8 +43,18 @@ class FakeAsyncClient:
     async def __aexit__(self, exc_type, exc, tb):
         return False
 
+    @classmethod
+    def reset(cls):
+        cls.last_request = None
+        cls.requests = []
+        cls.responses = []
+
     async def post(self, url: str, json: dict):
-        FakeAsyncClient.last_request = {"url": url, "json": json}
+        request = {"url": url, "json": json}
+        FakeAsyncClient.last_request = request
+        FakeAsyncClient.requests.append(request)
+        if FakeAsyncClient.responses:
+            return FakeAsyncClient.responses.pop(0)
         return FakeResponse(
             {
                 "choices": [
@@ -178,8 +190,58 @@ def test_app_health_and_config_endpoints(tmp_path: Path):
 
 
 
+def test_non_stream_chat_completion_retries_once_after_xmlish_fake_tool_call(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    FakeAsyncClient.reset()
+    FakeAsyncClient.responses = [
+        FakeResponse(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": "<tool_call><function=terminal><parameter=command>oci --help 2>&1</parameter></function></tool_call>",
+                        },
+                    }
+                ],
+                "usage": {"completion_tokens": 42},
+            }
+        ),
+        FakeResponse(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": "ok",
+                            "tool_calls": [{"id": "call-2", "function": {"name": "grep_logs", "arguments": "{}"}}],
+                        },
+                    }
+                ],
+                "usage": {"completion_tokens": 43},
+            }
+        ),
+    ]
+    app = create_app(Settings(log_dir=tmp_path, mode="balanced", upstream="http://upstream:8080"))
+    client = TestClient(app)
+
+    response = client.post("/v1/chat/completions", json=base_body())
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["finish_reason"] == "tool_calls"
+    assert len(FakeAsyncClient.requests) == 2
+    retry_messages = FakeAsyncClient.requests[1]["json"]["messages"]
+    assert retry_messages[-2]["role"] == "assistant"
+    assert "<tool_call>" in retry_messages[-2]["content"]
+    assert retry_messages[-1]["role"] == "user"
+    assert "Continue" in retry_messages[-1]["content"]
+    assert "Do not emit XML-like" in retry_messages[-1]["content"]
+
+
+
 def test_non_stream_chat_completion_forwards_with_policy(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    FakeAsyncClient.reset()
     app = create_app(Settings(log_dir=tmp_path, mode="balanced", upstream="http://upstream:8080"))
     client = TestClient(app)
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import itertools
 import json
 import logging
@@ -62,6 +63,12 @@ XMLISH_FAKE_TOOL_CALL_PATTERNS = [
     re.compile(r"<function=[^>]+>", re.IGNORECASE),
     re.compile(r"<parameter=[^>]+>", re.IGNORECASE),
 ]
+
+XMLISH_FAKE_TOOL_CALL_RETRY_PROMPT = (
+    "Continue from the previous state. "
+    "Do not emit XML-like or text-rendered tool calls such as <tool_call>, <function=...>, or <parameter=...>. "
+    "Use only normal assistant text or native structured tool_calls."
+)
 
 
 @dataclass(slots=True)
@@ -232,6 +239,33 @@ def detect_xmlish_fake_tool_call(content_text: str, *, tool_calls_count: int) ->
 
     matches = sum(bool(pattern.search(content_text)) for pattern in XMLISH_FAKE_TOOL_CALL_PATTERNS)
     return matches >= 2
+
+
+
+def extract_completion_details(resp: httpx.Response) -> tuple[str, int, str, Any]:
+    finish_reason = "unknown"
+    tool_calls_count = 0
+    content_text = resp.text
+    payload: Any = None
+    try:
+        payload = resp.json()
+        choice = (payload.get("choices") or [{}])[0]
+        finish_reason = choice.get("finish_reason", "unknown")
+        tool_calls_count = len(choice.get("message", {}).get("tool_calls") or [])
+        content_text = extract_content(choice.get("message", {}).get("content")) or resp.text
+    except Exception:
+        pass
+    return finish_reason, tool_calls_count, content_text, payload
+
+
+
+def build_retry_body_for_xmlish_fake_tool_call(body: dict[str, Any], content_text: str) -> dict[str, Any]:
+    retry_body = copy.deepcopy(body)
+    retry_messages = list(retry_body.get("messages", []) or [])
+    retry_messages.append({"role": "assistant", "content": content_text})
+    retry_messages.append({"role": "user", "content": XMLISH_FAKE_TOOL_CALL_RETRY_PROMPT})
+    retry_body["messages"] = retry_messages
+    return retry_body
 
 
 
@@ -590,18 +624,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(f"{settings.upstream}/v1/chat/completions", json=body)
 
+            finish_reason, tool_calls_count, content_text, payload = extract_completion_details(resp)
+            if detect_xmlish_fake_tool_call(content_text, tool_calls_count=tool_calls_count):
+                retry_body = build_retry_body_for_xmlish_fake_tool_call(body, content_text)
+                resp = await client.post(f"{settings.upstream}/v1/chat/completions", json=retry_body)
+                finish_reason, tool_calls_count, content_text, payload = extract_completion_details(resp)
+            
         duration_ms = int((time.monotonic() - started) * 1000)
-        finish_reason = "unknown"
-        tool_calls_count = 0
-        content_text = resp.text
-        try:
-            payload = resp.json()
-            choice = (payload.get("choices") or [{}])[0]
-            finish_reason = choice.get("finish_reason", "unknown")
-            tool_calls_count = len(choice.get("message", {}).get("tool_calls") or [])
-            content_text = extract_content(choice.get("message", {}).get("content")) or resp.text
-        except Exception:
-            pass
 
         log_response(
             log_writer,
