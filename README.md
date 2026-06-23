@@ -2,13 +2,16 @@
 
 `antiloop-proxy` is a small OpenAI-compatible HTTP proxy designed for local or perimeter-contained LLM deployments.
 
-It sits between a client application and an upstream model server such as `llama.cpp`, logs request/response metadata, detects repeated tool-result loops, and can selectively modify requests to keep tool-calling sessions moving.
+It sits between a client application and an upstream model server such as `llama.cpp`, logs request/response metadata, detects repeated tool-result loops, and can selectively modify or retry requests to keep tool-calling sessions moving.
 
 ## Features
 
 - OpenAI-compatible `/v1/chat/completions` proxy
 - Transparent passthrough for other endpoints such as `/v1/models`
 - Anti-loop heuristics for repeated tool-result cycles
+- Retry recovery for fake XML-ish tool-call text such as `<tool_call>` / `<function=...>` / `<parameter=...>`
+- Retry recovery for assistant-text loops after tool results (for example repeated “let me run the tool” narration with no structured tool call)
+- Post-tool stall recovery with a wall-clock timeout budget and a controlled retry path
 - Three policy modes:
   - `observe` — log only, never mutate requests
   - `balanced` — inject `tool_choice=required` after tool results unless a loop is detected
@@ -22,10 +25,14 @@ It sits between a client application and an upstream model server such as `llama
 
 Client application -> `antiloop-proxy` -> upstream OpenAI-compatible model server
 
-The proxy focuses on two operational problems common with local tool-calling models:
+The proxy focuses on these operational problems common with local tool-calling models:
 
 1. the model stops after receiving a tool result even though it should continue;
-2. the model falls into repetitive tool-result loops.
+2. the model falls into repetitive tool-result loops;
+3. the model emits fake XML-ish tool-call markup instead of native structured `tool_calls`;
+4. the continuation after a tool result stalls for too long and needs a bounded retry.
+
+For `stream=true` requests whose last message is a `tool` result, the proxy uses a buffered continuation path internally (`stream=false` upstream, then synthesized SSE back to the client). This makes it possible to inspect and recover malformed or stalled post-tool continuations before they leak to the client.
 
 ## Installation
 
@@ -167,6 +174,8 @@ All behavior is configured through environment variables.
 - `PROXY_MAX_TOKENS_OVERRIDE` — default `32768`; only applied when the client request omits `max_tokens`
 - `PROXY_REQUEST_TIMEOUT` — upstream timeout for chat completions
 - `PROXY_PASSTHROUGH_TIMEOUT` — timeout for non-chat passthrough endpoints
+- `PROXY_POST_TOOL_TIMEOUT` — wall-clock timeout budget for the first continuation request after a tool result, default `20`
+- `PROXY_POST_TOOL_RETRY_TIMEOUT` — wall-clock timeout budget for the retry request after a post-tool stall, default `30`
 - `PROXY_FORCE_TOOL_CHOICE_WHEN_TOOL_LAST` — default `true`
 
 ### Anti-loop tuning
@@ -197,6 +206,19 @@ Logs are written daily into the configured log directory:
 
 Only preview fragments are logged, and common credentials/tokens are redacted by default.
 
+The structured logs also record recovery decisions such as:
+
+- `xmlish_detected`
+- `xmlish_retry_attempted`
+- `xmlish_retry_recovered`
+- `assistant_loop_detected`
+- `assistant_loop_retry_attempted`
+- `assistant_loop_retry_recovered`
+- `stall_retry_attempted`
+- `stall_retry_recovered`
+
+This makes it practical to point a real coding agent at the proxy endpoint and inspect whether a failure was caused by loop text, fake tool markup, or a stalled post-tool continuation.
+
 ## Testing
 
 Run the test suite:
@@ -204,6 +226,31 @@ Run the test suite:
 ```bash
 python -m pytest
 ```
+
+For a tighter proxy-only regression run during development:
+
+```bash
+pytest -q tests/test_proxy.py -o 'addopts='
+```
+
+## Live debugging workflow
+
+When synthetic curl tests look fine but a real autonomous agent still misbehaves, debug against live client traffic instead of guessing from screenshots:
+
+1. run `antiloop-proxy` on a host where you can read the logs directly;
+2. point the real agent at `http://<host>:8081/v1`;
+3. verify:
+
+```bash
+curl http://127.0.0.1:8081/healthz
+curl http://127.0.0.1:8081/configz
+curl http://127.0.0.1:8081/v1/models
+```
+
+4. reproduce the issue with the real agent;
+5. inspect `logs/YYYY-MM-DD.log` and `logs/YYYY-MM-DD.jsonl` for the corresponding request/response pair.
+
+This is especially important for post-tool failures, because a simple non-stream canary may succeed while the real agent still fails in a streaming continuation path.
 
 ## Docker Compose example
 

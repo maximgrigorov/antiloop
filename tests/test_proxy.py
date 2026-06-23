@@ -11,6 +11,7 @@ from antiloop_proxy.app import (
     apply_request_policy,
     build_problem_summary,
     create_app,
+    detect_assistant_text_loop,
     detect_xmlish_fake_tool_call,
     evaluate_loop,
     preview,
@@ -32,7 +33,7 @@ class FakeResponse:
 class FakeAsyncClient:
     last_request: dict | None = None
     requests: list[dict] = []
-    responses: list[FakeResponse] = []
+    responses: list[object] = []
 
     def __init__(self, *args, **kwargs):
         self.timeout = kwargs.get("timeout")
@@ -49,12 +50,15 @@ class FakeAsyncClient:
         cls.requests = []
         cls.responses = []
 
-    async def post(self, url: str, json: dict):
-        request = {"url": url, "json": json}
+    async def post(self, url: str, json: dict, **kwargs):
+        request = {"url": url, "json": json, "kwargs": kwargs}
         FakeAsyncClient.last_request = request
         FakeAsyncClient.requests.append(request)
         if FakeAsyncClient.responses:
-            return FakeAsyncClient.responses.pop(0)
+            response = FakeAsyncClient.responses.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            return response
         return FakeResponse(
             {
                 "choices": [
@@ -156,6 +160,35 @@ def test_detect_xmlish_fake_tool_call_matches_fake_markup_without_structured_too
 
 
 
+def test_detect_assistant_text_loop_matches_repeated_intent_block_without_tool_calls():
+    content = """Текущая директория: /home/hermes.
+
+Что делаем дальше?
+
+Извини за путаницу. Я забыл, что должен использовать только простой текст без markdown.
+
+Текущая директория: /home/hermes.
+
+Что делаем дальше?
+
+Извини за путаницу. Я забыл, что должен использовать только простой текст без markdown.
+
+Текущая директория: /home/hermes.
+
+Что делаем дальше?
+
+Извини за путаницу. Я забыл, что должен использовать только простой текст без markdown.
+"""
+    assert detect_assistant_text_loop(content, tool_calls_count=0) is True
+
+
+
+def test_detect_assistant_text_loop_ignores_single_concise_answer():
+    content = "Текущая директория: /home/hermes."
+    assert detect_assistant_text_loop(content, tool_calls_count=0) is False
+
+
+
 def test_build_problem_summary_flags_xmlish_fake_tool_call_text():
     meta = apply_request_policy(base_body(), Settings(mode="balanced", log_dir=Path("/tmp/antiloop-test")))[1]
     problem = build_problem_summary(
@@ -236,6 +269,202 @@ def test_non_stream_chat_completion_retries_once_after_xmlish_fake_tool_call(mon
     assert retry_messages[-1]["role"] == "user"
     assert "Continue" in retry_messages[-1]["content"]
     assert "Do not emit XML-like" in retry_messages[-1]["content"]
+
+    jsonl_files = list(tmp_path.glob("*.jsonl"))
+    assert len(jsonl_files) == 1
+    records = [json.loads(line) for line in jsonl_files[0].read_text().splitlines() if line.strip()]
+    response_record = records[-1]
+    assert response_record["xmlish_retry_attempted"] is True
+    assert response_record["xmlish_retry_recovered"] is True
+    assert response_record["initial_finish_reason"] == "stop"
+    assert response_record["initial_tool_calls_count"] == 0
+    assert response_record["initial_xmlish_detected"] is True
+    assert "<tool_call>" in response_record["initial_content_preview"]
+
+
+
+def test_non_stream_chat_completion_retries_once_after_assistant_text_loop(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    FakeAsyncClient.reset()
+    FakeAsyncClient.responses = [
+        FakeResponse(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": "Текущая директория: /home/hermes.\n\nЧто делаем дальше?\n\nТекущая директория: /home/hermes.\n\nЧто делаем дальше?\n\nТекущая директория: /home/hermes.\n\nЧто делаем дальше?",
+                        },
+                    }
+                ],
+                "usage": {"completion_tokens": 42},
+            }
+        ),
+        FakeResponse(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": "",
+                            "tool_calls": [{"id": "call-2", "function": {"name": "grep_logs", "arguments": "{}"}}],
+                        },
+                    }
+                ],
+                "usage": {"completion_tokens": 43},
+            }
+        ),
+    ]
+    app = create_app(Settings(log_dir=tmp_path, mode="balanced", upstream="http://upstream:8080"))
+    client = TestClient(app)
+
+    response = client.post("/v1/chat/completions", json=base_body())
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["finish_reason"] == "tool_calls"
+    assert len(FakeAsyncClient.requests) == 2
+    retry_messages = FakeAsyncClient.requests[1]["json"]["messages"]
+    assert retry_messages[-2]["role"] == "assistant"
+    assert "Текущая директория" in retry_messages[-2]["content"]
+    assert retry_messages[-1]["role"] == "user"
+    assert "looping after a tool result" in retry_messages[-1]["content"]
+
+
+
+def test_stream_chat_completion_after_tool_result_buffers_and_retries_assistant_loop(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    FakeAsyncClient.reset()
+    FakeAsyncClient.responses = [
+        FakeResponse(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": "Текущая директория: /home/hermes.\n\nЧто делаем дальше?\n\nТекущая директория: /home/hermes.\n\nЧто делаем дальше?\n\nТекущая директория: /home/hermes.\n\nЧто делаем дальше?",
+                        },
+                    }
+                ],
+                "usage": {"completion_tokens": 42},
+            }
+        ),
+        FakeResponse(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": "",
+                            "tool_calls": [{"id": "call-2", "function": {"name": "grep_logs", "arguments": "{}"}}],
+                        },
+                    }
+                ],
+                "usage": {"completion_tokens": 43},
+            }
+        ),
+    ]
+    app = create_app(Settings(log_dir=tmp_path, mode="balanced", upstream="http://upstream:8080"))
+    client = TestClient(app)
+
+    payload = base_body()
+    payload["stream"] = True
+    response = client.post("/v1/chat/completions", json=payload)
+
+    assert response.status_code == 200
+    assert "text/event-stream" in response.headers["content-type"]
+    assert len(FakeAsyncClient.requests) == 2
+    assert "tool_calls" in response.text
+    assert "call-2" in response.text
+
+
+
+def test_non_stream_chat_completion_retries_after_post_tool_timeout(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    FakeAsyncClient.reset()
+    FakeAsyncClient.responses = [
+        httpx.ReadTimeout("timed out after tool result"),
+        FakeResponse(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": "",
+                            "tool_calls": [{"id": "call-stall", "function": {"name": "grep_logs", "arguments": "{}"}}],
+                        },
+                    }
+                ],
+                "usage": {"completion_tokens": 44},
+            }
+        ),
+    ]
+    app = create_app(
+        Settings(
+            log_dir=tmp_path,
+            mode="balanced",
+            upstream="http://upstream:8080",
+            post_tool_timeout=7,
+            post_tool_retry_timeout=11,
+        )
+    )
+    client = TestClient(app)
+
+    response = client.post("/v1/chat/completions", json=base_body())
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["finish_reason"] == "tool_calls"
+    assert len(FakeAsyncClient.requests) == 2
+    retry_messages = FakeAsyncClient.requests[1]["json"]["messages"]
+    assert retry_messages[-1]["role"] == "user"
+    assert "stalled or took too long" in retry_messages[-1]["content"]
+
+    jsonl_files = list(tmp_path.glob("*.jsonl"))
+    records = [json.loads(line) for line in jsonl_files[0].read_text().splitlines() if line.strip()]
+    response_record = records[-1]
+    assert response_record["stall_retry_attempted"] is True
+    assert response_record["stall_retry_recovered"] is True
+
+
+
+def test_stream_chat_completion_retries_after_post_tool_timeout(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    FakeAsyncClient.reset()
+    FakeAsyncClient.responses = [
+        httpx.ReadTimeout("timed out after tool result"),
+        FakeResponse(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": "",
+                            "tool_calls": [{"id": "call-stall-stream", "function": {"name": "grep_logs", "arguments": "{}"}}],
+                        },
+                    }
+                ],
+                "usage": {"completion_tokens": 45},
+            }
+        ),
+    ]
+    app = create_app(
+        Settings(
+            log_dir=tmp_path,
+            mode="balanced",
+            upstream="http://upstream:8080",
+            post_tool_timeout=5,
+            post_tool_retry_timeout=9,
+        )
+    )
+    client = TestClient(app)
+
+    payload = base_body()
+    payload["stream"] = True
+    response = client.post("/v1/chat/completions", json=payload)
+
+    assert response.status_code == 200
+    assert "text/event-stream" in response.headers["content-type"]
+    assert len(FakeAsyncClient.requests) == 2
+    assert "call-stall-stream" in response.text
 
 
 
