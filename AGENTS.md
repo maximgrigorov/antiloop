@@ -6,10 +6,32 @@ This repository contains `antiloop-proxy`, a generic OpenAI-compatible proxy ser
 
 Use this service when a client application must talk to an OpenAI-compatible endpoint, but the operator wants a local proxy layer that can:
 
+- repair tool calls that never became structured `tool_calls`,
 - log request/response summaries,
 - detect repeated tool-result loops,
 - selectively inject `tool_choice=required`,
 - preserve perimeter-contained model traffic.
+
+## Tool-call repairs
+
+Measured against three model families on llama.cpp b10276. Each repair is a pure,
+separately tested function and each can be switched off by env var.
+
+| repair | what it fixes | env var |
+|---|---|---|
+| promote prompt tools | Client described tools in the prompt but sent no `tools` field. llama.cpp then builds no tool grammar and installs no parser, so the model imitates its own template by hand and the markup lands in `content`. Measured: prose only -> 0/6 native calls; field present -> 6/6, for every model tried. This fixes the cause. | `PROXY_PROMOTE_PROMPT_TOOLS` |
+| salvage tool markup | Safety net: parse markup already sitting in `content` back into a real `tool_call`, with no extra upstream request. Fires only when the recovered name matches a tool the request declared, so it cannot invent a call. Covers the observed shapes: `<\|tool_call>call:functions.NAME({...})`, `<tool_call>functions/NAME({...})`, `NAME(key="value")`, a narrated `[{"name": ..., "arguments": ...}]`, the `<arg_key>/<arg_value>` form, and `<tool_call>{json}</tool_call>`. | `PROXY_SALVAGE_TOOL_MARKUP` |
+| guard truncated tool call | A call cut off by `max_tokens` has unparseable `arguments`. Because llama.cpp re-renders the whole history through the chat template on every request, sending it back makes the server answer `500 Failed to parse tool call arguments as JSON` and the session dies permanently. Retry once asking for compact arguments, then drop the call. | `PROXY_GUARD_TRUNCATED_TOOL_CALL` |
+| guard prose stalls | Turn ends by announcing the next action ("Let me check ...", a shell code fence) with tools available but no `tool_calls`. | `PROXY_GUARD_STALL_WHEN_TOOLS` |
+
+The markup a model invents is not stable — one model produced four different shapes in
+six attempts, one of them indistinguishable from prose. That is why promotion is the
+fix and salvage is only the net: pattern-matching invented markup can never be complete.
+
+Note on streaming: when the proxy buffers a turn it must emit
+`object: chat.completion.chunk` with `choices[].delta`. Handing a streaming client a
+raw `chat.completion` with `choices[].message` makes it fail to extract content and
+tool calls and stop.
 
 ## Deployment model
 

@@ -10,11 +10,20 @@ from antiloop_proxy.app import (
     Settings,
     apply_request_policy,
     build_problem_summary,
+    build_retry_body_for_tool_intent,
+    completion_payload_to_sse,
     create_app,
     detect_assistant_text_loop,
+    detect_tool_intent_without_call,
     detect_xmlish_fake_tool_call,
     evaluate_loop,
+    lenient_json_object,
+    parse_prompt_tool_specs,
     preview,
+    promote_prompt_tools,
+    salvage_tool_calls_from_content,
+    strip_broken_tool_calls,
+    truncated_tool_call_names,
 )
 
 
@@ -492,3 +501,543 @@ def test_passthrough_endpoint_forwards_requests(monkeypatch, tmp_path: Path):
     assert response.status_code == 200
     assert response.json() == {"ok": True}
     assert FakeAsyncClient.last_request["url"] == "http://upstream:8080/v1/models"
+
+
+
+def user_turn_body_with_tools() -> dict:
+    return {
+        "model": "local-model",
+        "messages": [{"role": "user", "content": "find the failing build"}],
+        "tools": [{"type": "function", "function": {"name": "grep_logs", "parameters": {}}}],
+    }
+
+
+def test_enable_thinking_injects_chat_template_kwargs():
+    # on -> inject True (preserving any other kwargs the client sent)
+    body = {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"foo": 1}}
+    out, _ = apply_request_policy(body, Settings(mode="observe", log_dir=Path("/tmp/antiloop-test"), enable_thinking=True))
+    assert out["chat_template_kwargs"] == {"foo": 1, "enable_thinking": True}
+    # off -> inject False even if absent
+    body2 = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+    out2, _ = apply_request_policy(body2, Settings(mode="observe", log_dir=Path("/tmp/antiloop-test"), enable_thinking=False))
+    assert out2["chat_template_kwargs"]["enable_thinking"] is False
+    # None (default) -> leave untouched
+    body3 = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+    out3, _ = apply_request_policy(body3, Settings(mode="observe", log_dir=Path("/tmp/antiloop-test")))
+    assert "chat_template_kwargs" not in out3
+
+
+def test_detect_tool_intent_without_call_matches_shell_fence_without_tool_calls():
+    content = "Sure, I'll check the files.\n\n```bash\nls -la\n```\n\nThen I'll continue."
+    assert detect_tool_intent_without_call(
+        content, tool_calls_count=0, tools_available=True, finish_reason="stop"
+    ) is True
+    # guard rails: must NOT fire otherwise
+    assert detect_tool_intent_without_call(
+        content, tool_calls_count=1, tools_available=True, finish_reason="stop"
+    ) is False
+    assert detect_tool_intent_without_call(
+        content, tool_calls_count=0, tools_available=False, finish_reason="stop"
+    ) is False
+    assert detect_tool_intent_without_call(
+        content, tool_calls_count=0, tools_available=True, finish_reason="length"
+    ) is False
+    assert detect_tool_intent_without_call(
+        "All done, the build failed at step X.", tool_calls_count=0, tools_available=True, finish_reason="stop"
+    ) is False
+    assert detect_tool_intent_without_call(
+        "Example:\n```python\nprint(1)\n```", tool_calls_count=0, tools_available=True, finish_reason="stop"
+    ) is False
+
+
+def test_detect_tool_intent_without_call_matches_trailing_action_intent_prose():
+    # No code fence — the turn just ENDS by announcing the next action and stops.
+    ru = "Не нашёл сборку через API.\n\nСначала посмотрю содержимое текущей директории."
+    en = "The REST API returned nothing useful.\n\nLet me check the current directory."
+    assert detect_tool_intent_without_call(ru, tool_calls_count=0, tools_available=True, finish_reason="stop") is True
+    assert detect_tool_intent_without_call(en, tool_calls_count=0, tools_available=True, finish_reason="stop") is True
+    # genuine final answers must NOT match (past tense / user-facing conclusion / sign-off)
+    assert detect_tool_intent_without_call(
+        "Готово. Я проверил логи — падение на шаге ansible (exit code 2).",
+        tool_calls_count=0, tools_available=True, finish_reason="stop",
+    ) is False
+    assert detect_tool_intent_without_call(
+        "Done. I've listed the files and found the bug. Let me know if you need more.",
+        tool_calls_count=0, tools_available=True, finish_reason="stop",
+    ) is False
+
+
+def test_build_retry_body_for_tool_intent_forces_required_tool_choice():
+    body = {
+        "model": "m",
+        "stream": True,
+        "tools": [{"type": "function", "function": {"name": "terminal"}}],
+        "messages": [{"role": "user", "content": "do it"}],
+    }
+    # default: nudge-only, does NOT force tool_choice (forcing required makes some
+    # models, e.g. Gemma 4 on llama.cpp b9664, run away and never terminate).
+    retry = build_retry_body_for_tool_intent(body, "```bash\nls\n```")
+    assert retry["stream"] is False
+    assert "tool_choice" not in retry
+    assert retry["messages"][-2]["role"] == "assistant"
+    assert retry["messages"][-1]["role"] == "user"
+    # opt-in forcing when explicitly requested
+    forced = build_retry_body_for_tool_intent(body, "```bash\nls\n```", force_tool_choice=True)
+    assert forced["tool_choice"] == "required"
+    # original body must be untouched
+    assert body["stream"] is True
+    assert "tool_choice" not in body
+
+
+def test_completion_payload_to_sse_emits_streaming_chunks_not_raw_completion():
+    # Regression: streaming clients (Zed) require chat.completion.chunk + delta, not
+    # a raw chat.completion with `message` — the latter makes them drop tool_calls and stop.
+    payload = {
+        "id": "cmpl-1",
+        "created": 123,
+        "model": "m",
+        "object": "chat.completion",
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "call-1", "function": {"name": "terminal", "arguments": "{}"}}],
+                },
+            }
+        ],
+    }
+    sse = completion_payload_to_sse(payload).decode("utf-8")
+    events = [
+        json.loads(line[len("data:"):].strip())
+        for line in sse.splitlines()
+        if line.startswith("data:") and "[DONE]" not in line
+    ]
+    assert events, "expected at least one SSE data event"
+    assert all(e["object"] == "chat.completion.chunk" for e in events)
+    first_choice = events[0]["choices"][0]
+    assert "delta" in first_choice and "message" not in first_choice
+    assert first_choice["delta"]["tool_calls"][0]["index"] == 0
+    assert first_choice["delta"]["tool_calls"][0]["id"] == "call-1"
+    assert events[-1]["choices"][0]["finish_reason"] == "tool_calls"
+    assert "data: [DONE]" in sse
+
+
+def test_route_without_v1_prefix_is_handled_by_smart_handler(monkeypatch, tmp_path: Path):
+    # Regression: Zed POSTs to /chat/completions (no /v1); it must hit the smart handler
+    # (balanced mode injects tool_choice=required after a tool result), not passthrough.
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    FakeAsyncClient.reset()
+    app = create_app(Settings(log_dir=tmp_path, mode="balanced", upstream="http://upstream:8080"))
+    client = TestClient(app)
+
+    response = client.post("/chat/completions", json=base_body())
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["finish_reason"] == "tool_calls"
+    assert FakeAsyncClient.last_request["url"] == "http://upstream:8080/v1/chat/completions"
+    assert FakeAsyncClient.last_request["json"]["tool_choice"] == "required"
+
+
+def test_stream_user_turn_recovers_tool_intent_stall(monkeypatch, tmp_path: Path):
+    # Streaming turn whose last message is a USER instruction (not a tool result): the model
+    # writes a shell command as a markdown ```bash block with no tool_calls. antiloop must
+    # buffer, retry with tool_choice=required, and return a proper chat.completion.chunk SSE.
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    FakeAsyncClient.reset()
+    FakeAsyncClient.responses = [
+        FakeResponse(
+            {
+                "choices": [
+                    {"finish_reason": "stop", "message": {"content": "I'll run:\n\n```bash\nls -la\n```"}}
+                ],
+                "usage": {"completion_tokens": 20},
+            }
+        ),
+        FakeResponse(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": "",
+                            "tool_calls": [{"id": "call-9", "function": {"name": "grep_logs", "arguments": "{}"}}],
+                        },
+                    }
+                ],
+                "usage": {"completion_tokens": 21},
+            }
+        ),
+    ]
+    app = create_app(Settings(log_dir=tmp_path, mode="balanced", upstream="http://upstream:8080"))
+    client = TestClient(app)
+
+    payload = user_turn_body_with_tools()
+    payload["stream"] = True
+    response = client.post("/chat/completions", json=payload)
+
+    assert response.status_code == 200
+    assert "text/event-stream" in response.headers["content-type"]
+    assert len(FakeAsyncClient.requests) == 2
+    assert FakeAsyncClient.requests[1]["json"]["tool_choice"] == "required"
+    assert "chat.completion.chunk" in response.text
+    assert "call-9" in response.text
+
+    records = [
+        json.loads(line)
+        for line in list(tmp_path.glob("*.jsonl"))[0].read_text().splitlines()
+        if line.strip()
+    ]
+    response_record = records[-1]
+    assert response_record["tool_intent_retry_attempted"] is True
+    assert response_record["tool_intent_retry_recovered"] is True
+
+
+def test_stream_tool_last_recovers_trailing_intent_prose_without_forcing_required(monkeypatch, tmp_path: Path):
+    # Reproduces the real seq-39 stall: after a tool result the model closes its turn with a
+    # plain "Let me check ..." sentence (no code fence, no tool_calls) and stops. antiloop must
+    # detect it and nudge — and, with force disabled (Gemma-safe), NOT set tool_choice=required.
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    FakeAsyncClient.reset()
+    FakeAsyncClient.responses = [
+        FakeResponse(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": "The REST API returned empty lists and a 404.\n\nLet me check the current directory.",
+                        },
+                    }
+                ],
+                "usage": {"completion_tokens": 30},
+            }
+        ),
+        FakeResponse(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": "",
+                            "tool_calls": [{"id": "call-7", "function": {"name": "grep_logs", "arguments": "{}"}}],
+                        },
+                    }
+                ],
+                "usage": {"completion_tokens": 12},
+            }
+        ),
+    ]
+    settings = Settings(
+        log_dir=tmp_path,
+        mode="balanced",
+        upstream="http://upstream:8080",
+        force_tool_choice_when_tool_last=False,  # Gemma-safe
+    )
+    app = create_app(settings)
+    client = TestClient(app)
+
+    payload = base_body()  # last_role == "tool"
+    payload["stream"] = True
+    response = client.post("/chat/completions", json=payload)
+
+    assert response.status_code == 200
+    assert len(FakeAsyncClient.requests) == 2
+    # nudge-only recovery: must NOT force tool_choice=required (would run away on Gemma)
+    assert "tool_choice" not in FakeAsyncClient.requests[1]["json"]
+    assert "call-7" in response.text
+    assert "chat.completion.chunk" in response.text
+
+    records = [
+        json.loads(line)
+        for line in list(tmp_path.glob("*.jsonl"))[0].read_text().splitlines()
+        if line.strip()
+    ]
+    assert records[-1]["tool_intent_retry_attempted"] is True
+    assert records[-1]["tool_intent_retry_recovered"] is True
+
+
+# ---------------------------------------------------------------------------
+# Tool-call repair.
+#
+# The markup fixtures below are VERBATIM captures from llama.cpp b10276, taken with
+# the tools declared only in the system prompt (no `tools` field). Using invented
+# strings here would test the regexes against my imagination instead of against what
+# the models actually emit, so every fixture is a real observed response.
+# ---------------------------------------------------------------------------
+
+GEMMA_LEAK = '<|tool_call>call:functions.system_metrics({metric: "gpu"})<tool_call|>'
+GLM_LEAK_SLASH = (
+    "I'll check the GPU memory usage on this host for you."
+    '<tool_call>functions/system_metrics({metric: "gpu"})'
+)
+GLM_LEAK_KWARGS = 'function system_metrics(metric="gpu")'
+GLM_LEAK_NARRATED = (
+    'tool_calls parameter (for reference):\n'
+    '[{"name": "system_metrics", "arguments": "{\\"metric\\": \\"gpu\\"}"}]\n\n'
+    "Let me get the GPU memory usage for you."
+)
+GLM_NATIVE_ARGKEY = (
+    "<tool_call>system_metrics<arg_key>metric</arg_key><arg_value>gpu</arg_value></tool_call>"
+)
+QWEN_NATIVE_JSON = (
+    '<tool_call>{"name": "system_metrics", "arguments": {"metric": "gpu"}}</tool_call>'
+)
+
+METRIC_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "system_metrics",
+            "description": "Get one host metric.",
+            "parameters": {
+                "type": "object",
+                "properties": {"metric": {"type": "string", "enum": ["gpu", "memory", "disk"]}},
+                "required": ["metric"],
+            },
+        },
+    }
+]
+
+
+def _salvaged_args(content: str, tools=METRIC_TOOLS) -> dict:
+    calls, _ = salvage_tool_calls_from_content(content, tools=tools)
+    assert calls, f"nothing salvaged from: {content!r}"
+    assert calls[0]["function"]["name"] == "system_metrics"
+    return json.loads(calls[0]["function"]["arguments"])
+
+
+def test_salvage_recovers_every_observed_markup_shape():
+    for fixture in (
+        GEMMA_LEAK,
+        GLM_LEAK_SLASH,
+        GLM_LEAK_KWARGS,
+        GLM_LEAK_NARRATED,
+        GLM_NATIVE_ARGKEY,
+        QWEN_NATIVE_JSON,
+    ):
+        assert _salvaged_args(fixture) == {"metric": "gpu"}
+
+
+def test_salvage_strips_the_markup_but_keeps_the_prose():
+    calls, cleaned = salvage_tool_calls_from_content(GLM_LEAK_SLASH, tools=METRIC_TOOLS)
+    assert calls
+    assert "<tool_call>" not in cleaned
+    assert "I'll check the GPU memory usage" in cleaned
+
+
+def test_salvage_refuses_a_name_the_request_never_declared():
+    """Salvage must never invent a call. An undeclared name is a hallucination, and
+    turning it into a real tool_call would be worse than the stall it repairs."""
+    leak = '<|tool_call>call:functions.rm_minus_rf({path: "/"})<tool_call|>'
+    calls, cleaned = salvage_tool_calls_from_content(leak, tools=METRIC_TOOLS)
+    assert calls is None
+    assert cleaned == leak
+
+
+def test_salvage_refuses_when_the_request_declared_no_tools():
+    calls, _ = salvage_tool_calls_from_content(GEMMA_LEAK, tools=[])
+    assert calls is None
+
+
+def test_salvage_ignores_prose_that_merely_mentions_a_tool():
+    prose = "I could use system_metrics for this, but the disk numbers are already known."
+    calls, _ = salvage_tool_calls_from_content(prose, tools=METRIC_TOOLS)
+    assert calls is None
+
+
+def test_lenient_json_object_accepts_unquoted_keys_and_single_quotes():
+    assert lenient_json_object('{metric: "gpu"}') == {"metric": "gpu"}
+    assert lenient_json_object("{'metric': 'gpu'}") == {"metric": "gpu"}
+    assert lenient_json_object('{"metric": "gpu"}') == {"metric": "gpu"}
+    assert lenient_json_object("not an object") is None
+    assert lenient_json_object('{"unterminated": "val') is None
+
+
+def test_parse_prompt_tool_specs_reads_a_tools_tag_block():
+    text = (
+        "You may call one or more functions.\n<tools>\n"
+        '{"type": "function", "function": {"name": "read_file", "description": "Read a file",'
+        ' "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}\n'
+        '{"type": "function", "function": {"name": "grep", "parameters": {"type": "object"}}}\n'
+        "</tools>"
+    )
+    specs = parse_prompt_tool_specs(text)
+    assert [s["function"]["name"] for s in specs] == ["read_file", "grep"]
+    assert specs[0]["function"]["parameters"]["properties"]["path"]["type"] == "string"
+
+
+def test_parse_prompt_tool_specs_reads_a_typescript_namespace():
+    text = (
+        "# Tools\n\n## functions\n\nnamespace functions {\n"
+        "// Get one host metric.\n"
+        'type system_metrics = (_: {\nmetric: "gpu" | "memory" | "disk",\nlines?: number,\n}) => any;\n'
+        "}\n"
+    )
+    specs = parse_prompt_tool_specs(text)
+    assert len(specs) == 1
+    fn = specs[0]["function"]
+    assert fn["name"] == "system_metrics"
+    assert fn["parameters"]["properties"]["metric"]["enum"] == ["gpu", "memory", "disk"]
+    assert fn["parameters"]["properties"]["lines"]["type"] == "number"
+    assert fn["parameters"]["required"] == ["metric"]
+
+
+def test_promote_prompt_tools_populates_the_tools_field():
+    body = {
+        "messages": [
+            {"role": "system", "content": "namespace functions {\ntype ping = (_: {host: string,}) => any;\n}"},
+            {"role": "user", "content": "check the host"},
+        ]
+    }
+    promoted = promote_prompt_tools(body)
+    assert promoted == ["ping"]
+    assert body["tools"][0]["function"]["name"] == "ping"
+
+
+def test_promote_prompt_tools_leaves_a_real_tools_field_alone():
+    body = {"tools": METRIC_TOOLS, "messages": [{"role": "system", "content": "<tools>{\"name\": \"x\"}</tools>"}]}
+    assert promote_prompt_tools(body) == []
+    assert body["tools"] == METRIC_TOOLS
+
+
+def test_observe_mode_never_promotes_prompt_tools():
+    body = {
+        "messages": [
+            {"role": "system", "content": "namespace functions {\ntype ping = (_: {host: string,}) => any;\n}"},
+        ]
+    }
+    result, meta = apply_request_policy(body, Settings(mode="observe", log_dir=Path("/tmp/antiloop-test")))
+    assert "tools" not in result
+    assert meta.prompt_tools_promoted == ()
+
+
+def test_balanced_mode_promotes_prompt_tools_and_records_them():
+    body = {
+        "messages": [
+            {"role": "system", "content": "namespace functions {\ntype ping = (_: {host: string,}) => any;\n}"},
+        ]
+    }
+    result, meta = apply_request_policy(body, Settings(mode="balanced", log_dir=Path("/tmp/antiloop-test")))
+    assert result["tools"][0]["function"]["name"] == "ping"
+    assert meta.prompt_tools_promoted == ("ping",)
+    assert meta.tools_count == 1
+
+
+def test_truncated_tool_call_names_flags_unparseable_arguments():
+    payload = {
+        "choices": [
+            {
+                "finish_reason": "length",
+                "message": {
+                    "tool_calls": [
+                        {"function": {"name": "submit_findings", "arguments": '{"summary": "the listing shows'}}
+                    ]
+                },
+            }
+        ]
+    }
+    assert truncated_tool_call_names(payload, finish_reason="length") == ["submit_findings"]
+
+
+def test_truncated_tool_call_names_accepts_valid_arguments():
+    payload = {
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "message": {"tool_calls": [{"function": {"name": "ok", "arguments": '{"a": 1}'}}]},
+            }
+        ]
+    }
+    assert truncated_tool_call_names(payload, finish_reason="tool_calls") == []
+
+
+def test_strip_broken_tool_calls_drops_only_the_unparseable_ones():
+    payload = {
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "message": {
+                    "tool_calls": [
+                        {"function": {"name": "good", "arguments": '{"a": 1}'}},
+                        {"function": {"name": "bad", "arguments": '{"a": '}},
+                    ]
+                },
+            }
+        ]
+    }
+    stripped = strip_broken_tool_calls(payload)
+    calls = stripped["choices"][0]["message"]["tool_calls"]
+    assert [c["function"]["name"] for c in calls] == ["good"]
+
+
+def test_non_stream_salvages_markup_into_real_tool_calls(monkeypatch, tmp_path: Path):
+    """End to end: the model leaks markup, the proxy hands the client a native call
+    and does NOT spend a retry round trip doing it."""
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    FakeAsyncClient.reset()
+    FakeAsyncClient.responses = [
+        FakeResponse(
+            {
+                "choices": [{"finish_reason": "stop", "message": {"content": GEMMA_LEAK}}],
+                "usage": {"completion_tokens": 12},
+            }
+        )
+    ]
+    app = create_app(Settings(log_dir=tmp_path, mode="balanced", upstream="http://upstream:8080"))
+    client = TestClient(app)
+
+    body = base_body()
+    body["messages"] = [{"role": "user", "content": "how much gpu memory is used?"}]
+    body["tools"] = METRIC_TOOLS
+    response = client.post("/v1/chat/completions", json=body)
+
+    assert response.status_code == 200
+    choice = response.json()["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    call = choice["message"]["tool_calls"][0]
+    assert call["function"]["name"] == "system_metrics"
+    assert json.loads(call["function"]["arguments"]) == {"metric": "gpu"}
+    assert len(FakeAsyncClient.requests) == 1, "salvage must not cost an extra upstream call"
+
+    records = [
+        json.loads(line)
+        for line in next(tmp_path.glob("*.jsonl")).read_text().splitlines()
+        if line.strip()
+    ]
+    assert records[-1]["salvaged"] is True
+
+
+def test_non_stream_retries_then_strips_a_truncated_tool_call(monkeypatch, tmp_path: Path):
+    """A tool call truncated by max_tokens must never reach the client: fed back into
+    the history it makes llama.cpp answer 500 and the session dies for good."""
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    FakeAsyncClient.reset()
+    broken = {
+        "choices": [
+            {
+                "finish_reason": "length",
+                "message": {
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "c1", "function": {"name": "submit_findings", "arguments": '{"summary": "still open'}}
+                    ],
+                },
+            }
+        ],
+        "usage": {"completion_tokens": 4096},
+    }
+    FakeAsyncClient.responses = [FakeResponse(broken), FakeResponse(json.loads(json.dumps(broken)))]
+    app = create_app(Settings(log_dir=tmp_path, mode="balanced", upstream="http://upstream:8080"))
+    client = TestClient(app)
+
+    body = base_body()
+    body["messages"] = [{"role": "user", "content": "summarise"}]
+    response = client.post("/v1/chat/completions", json=body)
+
+    assert response.status_code == 200
+    message = response.json()["choices"][0]["message"]
+    assert "tool_calls" not in message, "the unparseable call must be gone"
+    assert len(FakeAsyncClient.requests) == 2, "one retry asking for a compact call"
+    assert "cut off by the token limit" in FakeAsyncClient.requests[1]["json"]["messages"][-1]["content"]
