@@ -15,7 +15,10 @@ from antiloop_proxy.app import (
     create_app,
     detect_assistant_text_loop,
     detect_tool_intent_without_call,
+    detect_tool_call_cycle,
     detect_xmlish_fake_tool_call,
+    extract_reasoning_text,
+    tool_call_signature,
     evaluate_loop,
     lenient_json_object,
     parse_prompt_tool_specs,
@@ -1041,3 +1044,68 @@ def test_non_stream_retries_then_strips_a_truncated_tool_call(monkeypatch, tmp_p
     assert "tool_calls" not in message, "the unparseable call must be gone"
     assert len(FakeAsyncClient.requests) == 2, "one retry asking for a compact call"
     assert "cut off by the token limit" in FakeAsyncClient.requests[1]["json"]["messages"][-1]["content"]
+
+
+# --- чередование вызовов инструментов (A-B-A-B) ------------------------------
+# Пропущенный отказ 2026-10-13: Grug на задаче про Jira тринадцать ходов чередовал
+# два разных вызова. Множество tool-результатов состояло из двух элементов, поэтому
+# ни «одинаковые результаты», ни «текст вместо вызова» не срабатывали.
+
+def _assistant_call(name: str, **args):
+    return {
+        "role": "assistant",
+        "tool_calls": [{"function": {"name": name, "arguments": json.dumps(args)}}],
+    }
+
+
+def test_detect_tool_call_cycle_catches_alternation():
+    settings = Settings(mode="balanced", log_dir=Path("/tmp/antiloop-test"))
+    messages = []
+    for _ in range(3):
+        messages += [
+            _assistant_call("bash", command="tail -n 200 catalina.out"),
+            {"role": "tool", "content": "…лог приложения…"},
+            _assistant_call("bash", command="ls /opt/atlassian/jira/logs"),
+            {"role": "tool", "content": "каталог пуст"},
+        ]
+    result = evaluate_loop(messages, settings)
+    assert result.detected is True
+    assert "period 2" in result.reason
+
+
+def test_detect_tool_call_cycle_ignores_progress():
+    """Разные вызовы без повторяющегося периода — это нормальная работа."""
+    settings = Settings(mode="balanced", log_dir=Path("/tmp/antiloop-test"))
+    messages = []
+    for i in range(6):
+        messages += [
+            _assistant_call("bash", command=f"step-{i}"),
+            {"role": "tool", "content": f"вывод {i}"},
+        ]
+    assert detect_tool_call_cycle(messages, settings).detected is False
+
+
+def test_detect_tool_call_cycle_needs_two_distinct_calls():
+    """Период 1 оставляем evaluate_loop: там он уже разбирается по результатам."""
+    settings = Settings(mode="balanced", log_dir=Path("/tmp/antiloop-test"))
+    messages = []
+    for _ in range(4):
+        messages += [
+            _assistant_call("bash", command="одно и то же"),
+            {"role": "tool", "content": "разный вывод %d" % len(messages)},
+        ]
+    assert detect_tool_call_cycle(messages, settings).detected is False
+
+
+def test_tool_call_signature_distinguishes_arguments():
+    a = _assistant_call("bash", command="cat a.log")
+    b = _assistant_call("bash", command="cat b.log")
+    assert tool_call_signature(a) != tool_call_signature(b)
+    assert tool_call_signature(a) == tool_call_signature(_assistant_call("bash", command="cat a.log"))
+
+
+def test_extract_reasoning_text_reads_thinking_models():
+    payload = {"choices": [{"message": {"content": "", "reasoning_content": "размышление"}}]}
+    assert extract_reasoning_text(payload) == "размышление"
+    assert extract_reasoning_text({"choices": [{"message": {"content": "ответ"}}]}) == ""
+    assert extract_reasoning_text(None) == ""

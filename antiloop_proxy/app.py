@@ -113,6 +113,8 @@ class Settings:
     loop_min_tool_results: int = 3
     loop_min_common_tokens: int = 2
     loop_similarity_ratio: float = 1.25
+    loop_cycle_max_period: int = 4
+    loop_cycle_min_repeats: int = 2
     redact_logs: bool = True
     force_tool_choice_when_tool_last: bool = True
     guard_stall_when_tools: bool = True
@@ -180,6 +182,8 @@ class Settings:
             loop_min_tool_results=max(2, env_int("PROXY_LOOP_MIN_TOOL_RESULTS", defaults.loop_min_tool_results)),
             loop_min_common_tokens=max(1, env_int("PROXY_LOOP_MIN_COMMON_TOKENS", defaults.loop_min_common_tokens)),
             loop_similarity_ratio=max(1.0, env_float("PROXY_LOOP_SIMILARITY_RATIO", defaults.loop_similarity_ratio)),
+            loop_cycle_max_period=max(2, env_int("PROXY_LOOP_CYCLE_MAX_PERIOD", defaults.loop_cycle_max_period)),
+            loop_cycle_min_repeats=max(2, env_int("PROXY_LOOP_CYCLE_MIN_REPEATS", defaults.loop_cycle_min_repeats)),
             redact_logs=env_bool("PROXY_REDACT_LOGS", defaults.redact_logs),
             force_tool_choice_when_tool_last=env_bool(
                 "PROXY_FORCE_TOOL_CHOICE_WHEN_TOOL_LAST",
@@ -334,6 +338,29 @@ def detect_assistant_text_loop(content_text: str, *, tool_calls_count: int) -> b
         return True
     return False
 
+
+
+def extract_reasoning_text(source: Any) -> str:
+    """Текст размышлений из ответа, если модель думающая.
+
+    Принимает и распарсенный payload, и сырую строку тела: в log_response
+    payload недоступен, а content_text при пустом content и есть всё тело.
+
+    Нужен только для журнала. В detect_* его подставлять нельзя: там content
+    означает «модель написала текст вместо вызова», а раздумья — нормальная
+    часть ответа, и xmlish-детектор начал бы срабатывать на упоминания
+    <tool_call> внутри рассуждения.
+    """
+    if isinstance(source, str):
+        try:
+            source = json.loads(source)
+        except Exception:
+            return ""
+    try:
+        message = ((source or {}).get("choices") or [{}])[0].get("message") or {}
+        return str(message.get("reasoning_content") or "")
+    except Exception:
+        return ""
 
 
 def extract_completion_details(resp: httpx.Response) -> tuple[str, int, str, Any]:
@@ -692,12 +719,85 @@ async def request_with_post_tool_stall_recovery(
 
 
 
+def tool_call_signature(message: dict[str, Any]) -> str:
+    """Подпись набора вызовов инструментов в одном ответе ассистента.
+
+    Имя функции плюс нормализованные аргументы. Нужна, чтобы отличить
+    «та же команда ещё раз» от «другая команда»: без аргументов любые два
+    вызова read_file выглядели бы одинаково.
+    """
+    parts: list[str] = []
+    for call in message.get("tool_calls") or []:
+        fn = call.get("function") or {}
+        name = str(fn.get("name") or "")
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                args = {"_raw": args}
+        if isinstance(args, dict):
+            norm = ",".join(f"{k}={str(args[k]).strip().lower()[:120]}" for k in sorted(args))
+        else:
+            norm = str(args).strip().lower()[:120]
+        parts.append(f"{name}({norm})")
+    return "|".join(parts)
+
+
+def detect_tool_call_cycle(messages: list[dict[str, Any]], settings: Settings) -> LoopResult:
+    """Чередование вызовов инструментов: A-B-A-B, A-B-C-A-B-C.
+
+    evaluate_loop ловит только период 1 — когда подряд идут текстуально
+    одинаковые tool-результаты. Наблюдённый отказ (2026-10-13, Grug на задаче
+    про Jira) выглядел иначе: модель тринадцать ходов чередовала два разных
+    вызова, получала два разных результата, и ни один детектор не сработал.
+    Множество результатов состояло из двух элементов, а не из одного.
+
+    Здесь ищем в хвосте последовательности подписей период от 2 до
+    loop_cycle_max_period, повторённый не менее loop_cycle_min_repeats раз.
+    """
+    recent = (
+        messages[-settings.loop_message_lookback :]
+        if settings.loop_message_lookback > 0
+        else messages
+    )
+    sigs = [
+        tool_call_signature(m)
+        for m in recent
+        if m.get("role") == "assistant" and m.get("tool_calls")
+    ]
+    sigs = [x for x in sigs if x]
+    if len(sigs) < 4:
+        return LoopResult(False, 0, "")
+
+    for period in range(2, settings.loop_cycle_max_period + 1):
+        need = period * settings.loop_cycle_min_repeats
+        if len(sigs) < need:
+            continue
+        window = sigs[-need:]
+        base = window[:period]
+        if len(set(base)) < 2:
+            continue                      # период 1 — это забота evaluate_loop
+        if all(window[i] == base[i % period] for i in range(need)):
+            shown = " -> ".join(x.split("(")[0] or "?" for x in base)
+            return LoopResult(
+                True,
+                need,
+                f"tool calls cycle with period {period}: {shown}",
+            )
+    return LoopResult(False, 0, "")
+
+
 def evaluate_loop(messages: list[dict[str, Any]], settings: Settings) -> LoopResult:
     recent_messages = (
         messages[-settings.loop_message_lookback :]
         if settings.loop_message_lookback > 0
         else messages
     )
+    cycle = detect_tool_call_cycle(messages, settings)
+    if cycle.detected:
+        return cycle
+
     tool_contents = [
         extract_content(message.get("content"))
         for message in recent_messages
@@ -1476,7 +1576,11 @@ def log_response(
             "upstream_status": status_code,
             "finish_reason": finish_reason,
             "tool_calls_count": tool_calls_count,
-            "content_preview": preview(content_text, length=160, redact=redact),
+            "content_preview": preview(
+                content_text if content_text.lstrip()[:1] not in ("{", "[")
+                else (extract_reasoning_text(content_text) or content_text),
+                length=160, redact=redact,
+            ),
             "duration_ms": duration_ms,
             "truncated": finish_reason == "length",
             "problem": bool(problem),
